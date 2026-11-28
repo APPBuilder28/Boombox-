@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">Boombox</string>
+    <string name="tab_folders">Folders</string>
+    <string name="tab_songs">Songs</string>
+    <string name="tab_favorites">Favorites</string>
+    <string name="tab_playlists">Playlists</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_equalizer">Equalizer</string>
+    <string name="nav_scan_media">Scan Media</string>
+    <string name="nav_help">Help</string>
+    <string name="empty_favorites_title">No favorites yet — tap the ❤️ to add songs</string>
+    <string name="empty_favorites_subtitle">Songs you heart across folders, playlists, or Now Playing will appear right here.</string>
+    <string name="action_browse_songs">Browse Songs</string>
+    <string name="search_placeholder">Search songs, artists, albums, folders…</string>
+    <string name="now_playing_label">Now Playing</string>
+    <string name="smart_most_played">Most Played</string>
+    <string name="smart_recently_added">Recently Added</string>
+</resources>

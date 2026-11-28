@@ -1,0 +1,508 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.EqualizerPreset
+import com.example.data.EqualizerState
+import com.example.data.FolderSortOption
+import com.example.data.MusicFolder
+import com.example.data.MusicTrack
+import com.example.data.PlaybackState
+import com.example.data.PlaylistSortOption
+import com.example.data.PlaylistSummary
+import com.example.data.SearchFilter
+import com.example.data.SmartPlaylistType
+import com.example.data.SongSortOption
+import com.example.data.local.BoomboxDatabase
+import com.example.data.media.AudioSynthesizerAndScanner
+import com.example.data.prefs.UserPreferences
+import com.example.data.prefs.UserPreferencesRepository
+import com.example.data.repository.MusicRepository
+import com.example.player.BoomboxAudioPlayer
+import com.example.ui.theme.AccentPalette
+import com.example.ui.theme.ThemeMode
+import java.io.File
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class SearchResults(
+    val tracks: List<MusicTrack> = emptyList(),
+    val folders: List<MusicFolder> = emptyList(),
+    val artists: List<Pair<String, Int>> = emptyList(),
+    val albums: List<Pair<String, Int>> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = tracks.isEmpty() && folders.isEmpty() && artists.isEmpty() && albums.isEmpty()
+}
+
+class BoomboxViewModel(application: Application) : AndroidViewModel(application) {
+    private val database = BoomboxDatabase.getInstance(application)
+    private val scanner = AudioSynthesizerAndScanner(application)
+    private val prefsRepo = UserPreferencesRepository(application)
+    private val repository = MusicRepository(database, scanner, prefsRepo)
+
+    private val audioPlayer = BoomboxAudioPlayer(
+        context = application,
+        onTrackStarted = { trackId ->
+            viewModelScope.launch { repository.recordTrackPlayed(trackId) }
+        },
+    )
+
+    val playbackState: StateFlow<PlaybackState> = audioPlayer.playbackState
+    val equalizerState: StateFlow<EqualizerState> = audioPlayer.equalizerState
+
+    val preferences: StateFlow<UserPreferences> = repository.preferencesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = UserPreferences(),
+    )
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _searchFilter = MutableStateFlow(SearchFilter.ALL)
+    val searchFilter: StateFlow<SearchFilter> = _searchFilter.asStateFlow()
+
+    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+
+    private val allTracksRaw: StateFlow<List<MusicTrack>> = repository.allTracksFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    private val hiddenFolderPaths: StateFlow<Set<String>> = repository.hiddenFoldersFlow
+        .combine(MutableStateFlow(Unit)) { list, _ -> list.map { it.folderPath }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    val allFoldersIncludingHidden: StateFlow<List<MusicFolder>> = combine(
+        allTracksRaw,
+        hiddenFolderPaths,
+        preferences,
+    ) { tracks, hiddenPaths, prefs ->
+        buildSortedFolders(tracks, hiddenPaths, prefs.folderSortOption, includeHidden = true)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val visibleFolders: StateFlow<List<MusicFolder>> = combine(
+        allTracksRaw,
+        hiddenFolderPaths,
+        preferences,
+    ) { tracks, hiddenPaths, prefs ->
+        buildSortedFolders(tracks, hiddenPaths, prefs.folderSortOption, includeHidden = false)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val visibleSongs: StateFlow<List<MusicTrack>> = combine(
+        allTracksRaw,
+        hiddenFolderPaths,
+        preferences,
+    ) { tracks, hiddenPaths, prefs ->
+        val filtered = tracks.filter { it.folderPath !in hiddenPaths }
+        sortSongs(filtered, prefs.songSortOption)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val favoriteSongs: StateFlow<List<MusicTrack>> = combine(
+        visibleSongs,
+        preferences,
+    ) { songs, prefs ->
+        sortSongs(songs.filter { it.isFavorite }, prefs.favoritesSortOption)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val mostPlayedSongs: StateFlow<List<MusicTrack>> = visibleSongs
+        .combine(MutableStateFlow(Unit)) { songs, _ ->
+            songs.filter { it.playCount > 0 }
+                .sortedWith(compareByDescending<MusicTrack> { it.playCount }.thenByDescending { it.lastPlayedAt })
+                .take(15)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val recentlyAddedSongs: StateFlow<List<MusicTrack>> = visibleSongs
+        .combine(MutableStateFlow(Unit)) { songs, _ ->
+            songs.sortedByDescending { it.dateAddedEpochSec }.take(15)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val customPlaylists: StateFlow<List<PlaylistSummary>> = combine(
+        repository.playlistsFlow,
+        preferences,
+    ) { playlists, prefs ->
+        sortPlaylists(playlists, prefs.playlistSortOption)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val playlistTrackIdsMap: StateFlow<Map<Long, List<String>>> = repository.playlistTrackIdsMapFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap(),
+    )
+
+    val searchResults: StateFlow<SearchResults> = combine(
+        _searchQuery,
+        _searchFilter,
+        visibleSongs,
+        visibleFolders,
+    ) { query, filter, songs, folders ->
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) {
+            SearchResults()
+        } else {
+            val matchedTracks = if (filter == SearchFilter.ALL || filter == SearchFilter.SONGS) {
+                songs.filter {
+                    it.title.lowercase().contains(q) ||
+                        it.artist.lowercase().contains(q) ||
+                        it.album.lowercase().contains(q) ||
+                        it.folderName.lowercase().contains(q)
+                }
+            } else emptyList()
+
+            val matchedFolders = if (filter == SearchFilter.ALL || filter == SearchFilter.FOLDERS) {
+                folders.filter {
+                    it.folderName.lowercase().contains(q) || it.folderPath.lowercase().contains(q)
+                }
+            } else emptyList()
+
+            val matchedArtists = if (filter == SearchFilter.ALL || filter == SearchFilter.ARTISTS) {
+                songs.groupBy { it.artist }
+                    .filterKeys { it.lowercase().contains(q) }
+                    .map { (artist, list) -> artist to list.size }
+                    .sortedBy { it.first.lowercase() }
+            } else emptyList()
+
+            val matchedAlbums = if (filter == SearchFilter.ALL || filter == SearchFilter.ALBUMS) {
+                songs.groupBy { it.album }
+                    .filterKeys { it.lowercase().contains(q) }
+                    .map { (album, list) -> album to list.size }
+                    .sortedBy { it.first.lowercase() }
+            } else emptyList()
+
+            SearchResults(
+                tracks = matchedTracks,
+                folders = matchedFolders,
+                artists = matchedArtists,
+                albums = matchedAlbums,
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SearchResults())
+
+    init {
+        viewModelScope.launch {
+            rescanMedia(showToast = false)
+        }
+        viewModelScope.launch {
+            visibleSongs.collect { songs ->
+                audioPlayer.syncUpdatedTracks(songs)
+                if (songs.isNotEmpty() && audioPlayer.playbackState.value.currentTrack == null) {
+                    audioPlayer.loadTrackIfIdle(songs, sourceLabel = "Library")
+                }
+            }
+        }
+        viewModelScope.launch {
+            preferences.collect { prefs ->
+                audioPlayer.applyEqualizerConfig(prefs.eqEnabled, prefs.eqPreset, prefs.eqBandLevelsDb)
+            }
+        }
+    }
+
+    fun getTracksForFolder(folderPath: String): List<MusicTrack> =
+        visibleSongs.value.filter { it.folderPath == folderPath }
+
+    fun getTracksForPlaylist(playlistId: Long): List<MusicTrack> {
+        val ids = playlistTrackIdsMap.value[playlistId].orEmpty()
+        val byId = allTracksRaw.value.associateBy { it.id }
+        return ids.mapNotNull { byId[it] }
+    }
+
+    fun getTracksForSmartPlaylist(type: SmartPlaylistType): List<MusicTrack> = when (type) {
+        SmartPlaylistType.MOST_PLAYED -> mostPlayedSongs.value
+        SmartPlaylistType.RECENTLY_ADDED -> recentlyAddedSongs.value
+    }
+
+    fun getTracksForArtist(artist: String): List<MusicTrack> =
+        visibleSongs.value.filter { it.artist == artist }
+
+    fun getTracksForAlbum(album: String): List<MusicTrack> =
+        visibleSongs.value.filter { it.album == album }
+
+    fun rescanMedia(showToast: Boolean = true) {
+        if (_isScanning.value) return
+        viewModelScope.launch {
+            _isScanning.value = true
+            val count = repository.scanAndSyncLibrary()
+            _isScanning.value = false
+            if (showToast) {
+                emitMessage("Media scan complete — $count tracks ready")
+            }
+        }
+    }
+
+    fun onDeviceFolderSelected(uri: Uri) {
+        viewModelScope.launch {
+            _isScanning.value = true
+            runCatching {
+                getApplication<Application>().contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            val total = repository.addDeviceFolderUri(uri.toString())
+            _isScanning.value = false
+            emitMessage("Folder linked — $total tracks in library")
+        }
+    }
+
+    // Playback actions
+    fun playTrackList(tracks: List<MusicTrack>, startIndex: Int = 0, sourceLabel: String, shuffle: Boolean = false) {
+        audioPlayer.playQueue(tracks, startIndex, sourceLabel, shuffle)
+    }
+
+    fun playFolder(folder: MusicFolder, shuffle: Boolean = false) {
+        val tracks = getTracksForFolder(folder.folderPath)
+        if (tracks.isNotEmpty()) {
+            audioPlayer.playQueue(tracks, 0, sourceLabel = folder.folderName, shuffle = shuffle)
+        }
+    }
+
+    fun togglePlayPause() = audioPlayer.togglePlayPause()
+    fun skipNext() = audioPlayer.skipNext()
+    fun skipPrevious() = audioPlayer.skipPrevious()
+    fun seekTo(ms: Long) = audioPlayer.seekTo(ms)
+    fun toggleRepeatMode() = audioPlayer.toggleRepeatMode()
+    fun toggleShuffle() = audioPlayer.toggleShuffle()
+    fun setPlaybackSpeed(speed: Float) = audioPlayer.setPlaybackSpeed(speed)
+    fun setVolumeFraction(fraction: Float) = audioPlayer.setVolumeFraction(fraction)
+    fun toggleMute() = audioPlayer.toggleMute()
+
+    // Favorites
+    fun toggleFavorite(track: MusicTrack) {
+        viewModelScope.launch {
+            val nextFav = !track.isFavorite
+            repository.toggleFavorite(track.id, nextFav)
+            emitMessage(if (nextFav) "Added \"${track.title}\" to Favorites" else "Removed from Favorites")
+        }
+    }
+
+    // Delete track
+    fun deleteTrack(track: MusicTrack) {
+        viewModelScope.launch {
+            repository.deleteTrack(track.id)
+            emitMessage("Deleted \"${track.title}\"")
+        }
+    }
+
+    // Share intent builder
+    fun buildShareIntent(track: MusicTrack): Intent {
+        val app = getApplication<Application>()
+        val shareIntent = Intent(Intent.ACTION_SEND)
+        val uri: Uri? = when {
+            !track.contentUri.isNullOrBlank() -> Uri.parse(track.contentUri)
+            !track.filePath.isNullOrBlank() -> runCatching {
+                FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", File(track.filePath))
+            }.getOrNull()
+            else -> null
+        }
+
+        if (uri != null) {
+            shareIntent.type = track.mimeType
+            shareIntent.putExtra(Intent.EXTRA_STREAM, uri)
+            shareIntent.putExtra(Intent.EXTRA_SUBJECT, "${track.title} — ${track.artist}")
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } else {
+            shareIntent.type = "text/plain"
+            shareIntent.putExtra(Intent.EXTRA_TEXT, "Listening to ${track.title} by ${track.artist} on Boombox")
+        }
+        return Intent.createChooser(shareIntent, "Share \"${track.title}\"")
+    }
+
+    // Playlists
+    fun createPlaylist(name: String, initialTrackId: String? = null) {
+        viewModelScope.launch {
+            val id = repository.createPlaylist(name)
+            if (id > 0L) {
+                if (initialTrackId != null) {
+                    repository.addTrackToPlaylist(id, initialTrackId)
+                    emitMessage("Created \"$name\" and added track")
+                } else {
+                    emitMessage("Created playlist \"$name\"")
+                }
+            }
+        }
+    }
+
+    fun renamePlaylist(playlistId: Long, newName: String) {
+        viewModelScope.launch {
+            repository.renamePlaylist(playlistId, newName)
+            emitMessage("Renamed playlist to \"$newName\"")
+        }
+    }
+
+    fun deletePlaylist(playlist: PlaylistSummary) {
+        viewModelScope.launch {
+            repository.deletePlaylist(playlist.id)
+            emitMessage("Deleted playlist \"${playlist.name}\"")
+        }
+    }
+
+    fun addTrackToPlaylist(playlist: PlaylistSummary, track: MusicTrack) {
+        viewModelScope.launch {
+            repository.addTrackToPlaylist(playlist.id, track.id)
+            emitMessage("Added \"${track.title}\" to ${playlist.name}")
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: Long, track: MusicTrack) {
+        viewModelScope.launch {
+            repository.removeTrackFromPlaylist(playlistId, track.id)
+            emitMessage("Removed \"${track.title}\" from playlist")
+        }
+    }
+
+    // Search
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun updateSearchFilter(filter: SearchFilter) {
+        _searchFilter.value = filter
+    }
+
+    // Settings & Preferences
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
+    }
+
+    fun toggleQuickLightDark(currentlyDark: Boolean) {
+        val next = if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK
+        setThemeMode(next)
+        emitMessage(if (next == ThemeMode.DARK) "Dark theme enabled" else "Light theme enabled")
+    }
+
+    fun setAccentPalette(palette: AccentPalette) {
+        viewModelScope.launch { repository.setAccentPalette(palette) }
+    }
+
+    fun setFolderSort(option: FolderSortOption) {
+        viewModelScope.launch { repository.setFolderSort(option) }
+    }
+
+    fun setSongSort(option: SongSortOption) {
+        viewModelScope.launch { repository.setSongSort(option) }
+    }
+
+    fun setFavoritesSort(option: SongSortOption) {
+        viewModelScope.launch { repository.setFavoritesSort(option) }
+    }
+
+    fun setPlaylistSort(option: PlaylistSortOption) {
+        viewModelScope.launch { repository.setPlaylistSort(option) }
+    }
+
+    fun setFolderHidden(folder: MusicFolder, hidden: Boolean) {
+        viewModelScope.launch {
+            repository.setFolderHidden(folder.folderPath, folder.folderName, hidden)
+            emitMessage(if (hidden) "Hidden folder \"${folder.folderName}\"" else "Restored folder \"${folder.folderName}\"")
+        }
+    }
+
+    // Equalizer
+    fun setEqEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setEqEnabled(enabled) }
+    }
+
+    fun selectEqPreset(preset: EqualizerPreset) {
+        viewModelScope.launch {
+            repository.setEqPresetAndBands(preset, preset.bandLevelsDb)
+        }
+    }
+
+    fun updateEqBand(bandIndex: Int, levelDb: Float) {
+        val current = equalizerState.value.bandLevelsDb.toMutableList()
+        if (bandIndex !in current.indices) return
+        current[bandIndex] = levelDb.coerceIn(-10f, 10f)
+        viewModelScope.launch {
+            repository.setEqPresetAndBands(EqualizerPreset.CUSTOM, current)
+        }
+    }
+
+    private fun emitMessage(message: String) {
+        _snackbarMessage.tryEmit(message)
+    }
+
+    private fun buildSortedFolders(
+        tracks: List<MusicTrack>,
+        hiddenPaths: Set<String>,
+        sortOption: FolderSortOption,
+        includeHidden: Boolean,
+    ): List<MusicFolder> {
+        val grouped = tracks.groupBy { it.folderPath }
+        val folders = grouped.mapNotNull { (path, folderTracks) ->
+            val isHidden = path in hiddenPaths
+            if (!includeHidden && isHidden) return@mapNotNull null
+            MusicFolder(
+                folderPath = path,
+                folderName = folderTracks.first().folderName,
+                trackCount = folderTracks.size,
+                totalDurationMs = folderTracks.sumOf { it.durationMs },
+                latestModifiedEpochSec = folderTracks.maxOfOrNull { it.dateAddedEpochSec } ?: 0L,
+                previewArtworkKeys = folderTracks.map { it.artworkKey }.distinct().take(4),
+                isHidden = isHidden,
+            )
+        }
+        return when (sortOption) {
+            FolderSortOption.NAME_ASC -> folders.sortedBy { it.folderName.lowercase() }
+            FolderSortOption.NAME_DESC -> folders.sortedByDescending { it.folderName.lowercase() }
+            FolderSortOption.DATE_DESC -> folders.sortedByDescending { it.latestModifiedEpochSec }
+            FolderSortOption.DATE_ASC -> folders.sortedBy { it.latestModifiedEpochSec }
+            FolderSortOption.TRACK_COUNT_DESC -> folders.sortedByDescending { it.trackCount }
+            FolderSortOption.TRACK_COUNT_ASC -> folders.sortedBy { it.trackCount }
+        }
+    }
+
+    fun sortTracksWithOption(tracks: List<MusicTrack>, sortOption: SongSortOption): List<MusicTrack> =
+        sortSongs(tracks, sortOption)
+
+    private fun sortSongs(tracks: List<MusicTrack>, sortOption: SongSortOption): List<MusicTrack> =
+        when (sortOption) {
+            SongSortOption.TITLE_ASC -> tracks.sortedBy { it.title.lowercase() }
+            SongSortOption.TITLE_DESC -> tracks.sortedByDescending { it.title.lowercase() }
+            SongSortOption.FILE_NAME_ASC -> tracks.sortedBy { it.fileName.lowercase() }
+            SongSortOption.FILE_NAME_DESC -> tracks.sortedByDescending { it.fileName.lowercase() }
+            SongSortOption.ARTIST_ASC -> tracks.sortedWith(compareBy<MusicTrack> { it.artist.lowercase() }.thenBy { it.title.lowercase() })
+            SongSortOption.DATE_ADDED_DESC -> tracks.sortedByDescending { it.dateAddedEpochSec }
+            SongSortOption.DATE_ADDED_ASC -> tracks.sortedBy { it.dateAddedEpochSec }
+            SongSortOption.DURATION_DESC -> tracks.sortedByDescending { it.durationMs }
+            SongSortOption.DURATION_ASC -> tracks.sortedBy { it.durationMs }
+            SongSortOption.MOST_PLAYED -> tracks.sortedWith(compareByDescending<MusicTrack> { it.playCount }.thenBy { it.title.lowercase() })
+        }
+
+    private fun sortPlaylists(playlists: List<PlaylistSummary>, sortOption: PlaylistSortOption): List<PlaylistSummary> =
+        when (sortOption) {
+            PlaylistSortOption.DATE_CREATED_DESC -> playlists.sortedByDescending { it.createdAt }
+            PlaylistSortOption.DATE_CREATED_ASC -> playlists.sortedBy { it.createdAt }
+            PlaylistSortOption.NAME_ASC -> playlists.sortedBy { it.name.lowercase() }
+            PlaylistSortOption.NAME_DESC -> playlists.sortedByDescending { it.name.lowercase() }
+            PlaylistSortOption.TRACK_COUNT_DESC -> playlists.sortedWith(compareByDescending<PlaylistSummary> { it.trackCount }.thenBy { it.name.lowercase() })
+        }
+
+    override fun onCleared() {
+        super.onCleared()
+        audioPlayer.release()
+    }
+}

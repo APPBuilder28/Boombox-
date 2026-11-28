@@ -1,0 +1,6 @@
+{
+  "name": "Boombox",
+  "description": "A modern Material 3 folder-based Android music player with playlists, favorites, equalizer, search, and customizable light and dark themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
