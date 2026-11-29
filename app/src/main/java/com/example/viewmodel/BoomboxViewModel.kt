@@ -6,6 +6,9 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AppLanguage
+import com.example.data.AudioFocusBehavior
+import com.example.data.DabStation
 import com.example.data.EqualizerPreset
 import com.example.data.EqualizerState
 import com.example.data.FolderSortOption
@@ -15,17 +18,23 @@ import com.example.data.PlaybackState
 import com.example.data.PlaylistSortOption
 import com.example.data.PlaylistSummary
 import com.example.data.SearchFilter
+import com.example.data.SleepTimerState
 import com.example.data.SmartPlaylistType
 import com.example.data.SongSortOption
+import com.example.data.VisualizerFrame
 import com.example.data.local.BoomboxDatabase
 import com.example.data.media.AudioSynthesizerAndScanner
 import com.example.data.prefs.UserPreferences
 import com.example.data.prefs.UserPreferencesRepository
+import com.example.data.radio.DabRadioRepository
 import com.example.data.repository.MusicRepository
-import com.example.player.BoomboxAudioPlayer
+import com.example.player.BoomboxPlayerRegistry
+import com.example.player.ShakeAndAudioDeviceController
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -52,16 +61,56 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
     private val scanner = AudioSynthesizerAndScanner(application)
     private val prefsRepo = UserPreferencesRepository(application)
     private val repository = MusicRepository(database, scanner, prefsRepo)
+    private val dabRepository = DabRadioRepository()
 
-    private val audioPlayer = BoomboxAudioPlayer(
+    private val _sleepTimerState = MutableStateFlow(SleepTimerState())
+    val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
+    private var sleepTimerJob: Job? = null
+
+    private val _dabStations = MutableStateFlow(dabRepository.defaultStations())
+    val dabStations: StateFlow<List<DabStation>> = _dabStations.asStateFlow()
+
+    private val _isScanningDab = MutableStateFlow(false)
+    val isScanningDab: StateFlow<Boolean> = _isScanningDab.asStateFlow()
+
+    private val _dabSearchQuery = MutableStateFlow("")
+    val dabSearchQuery: StateFlow<String> = _dabSearchQuery.asStateFlow()
+
+    private val audioPlayer = BoomboxPlayerRegistry.getOrCreate(
         context = application,
         onTrackStarted = { trackId ->
             viewModelScope.launch { repository.recordTrackPlayed(trackId) }
+        },
+        shouldStopAfterCurrentSong = { _sleepTimerState.value.isActive && _sleepTimerState.value.stopAtEndOfSong },
+        onStoppedAtEndOfSong = {
+            _sleepTimerState.value = SleepTimerState()
+            emitMessage("Sleep timer finished — playback paused")
+        },
+    )
+
+    private val hardwareController = ShakeAndAudioDeviceController(
+        context = application,
+        onShakeDetected = {
+            if (playbackState.value.currentTrack != null) {
+                audioPlayer.skipNext()
+                emitMessage("Skipped to next song by shaking")
+            }
+        },
+        onAudioBecomingNoisy = {
+            if (playbackState.value.isPlaying) {
+                audioPlayer.pausePlayback()
+            }
+        },
+        onBluetoothAudioConnected = {
+            if (preferences.value.disallowBluetoothAutoPlay) {
+                audioPlayer.enforceBluetoothAutoPlayBlock()
+            }
         },
     )
 
     val playbackState: StateFlow<PlaybackState> = audioPlayer.playbackState
     val equalizerState: StateFlow<EqualizerState> = audioPlayer.equalizerState
+    val visualizerFrame: StateFlow<VisualizerFrame> = audioPlayer.visualizerFrame
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow.stateIn(
         scope = viewModelScope,
@@ -96,7 +145,9 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
         hiddenFolderPaths,
         preferences,
     ) { tracks, hiddenPaths, prefs ->
-        buildSortedFolders(tracks, hiddenPaths, prefs.folderSortOption, includeHidden = true)
+        val minDurationMs = prefs.hideShortSongsSec * 1000L
+        val nonShort = if (minDurationMs > 0L) tracks.filter { it.durationMs >= minDurationMs } else tracks
+        buildSortedFolders(nonShort, hiddenPaths, prefs.folderSortOption, includeHidden = true)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val visibleFolders: StateFlow<List<MusicFolder>> = combine(
@@ -104,7 +155,9 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
         hiddenFolderPaths,
         preferences,
     ) { tracks, hiddenPaths, prefs ->
-        buildSortedFolders(tracks, hiddenPaths, prefs.folderSortOption, includeHidden = false)
+        val minDurationMs = prefs.hideShortSongsSec * 1000L
+        val nonShort = if (minDurationMs > 0L) tracks.filter { it.durationMs >= minDurationMs } else tracks
+        buildSortedFolders(nonShort, hiddenPaths, prefs.folderSortOption, includeHidden = false)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val visibleSongs: StateFlow<List<MusicTrack>> = combine(
@@ -112,7 +165,10 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
         hiddenFolderPaths,
         preferences,
     ) { tracks, hiddenPaths, prefs ->
-        val filtered = tracks.filter { it.folderPath !in hiddenPaths }
+        val minDurationMs = prefs.hideShortSongsSec * 1000L
+        val filtered = tracks.filter {
+            it.folderPath !in hiddenPaths && (minDurationMs <= 0L || it.durationMs >= minDurationMs)
+        }
         sortSongs(filtered, prefs.songSortOption)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -203,6 +259,7 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SearchResults())
 
     init {
+        hardwareController.startAudioDeviceMonitoring()
         viewModelScope.launch {
             rescanMedia(showToast = false)
         }
@@ -217,6 +274,10 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             preferences.collect { prefs ->
                 audioPlayer.applyEqualizerConfig(prefs.eqEnabled, prefs.eqPreset, prefs.eqBandLevelsDb)
+                audioPlayer.setGaplessPlaybackEnabled(prefs.gaplessPlayback)
+                audioPlayer.setFadeOnTrackEndEnabled(prefs.fadeOnTrackEnd)
+                audioPlayer.setAudioFocusBehavior(prefs.audioFocusBehavior)
+                hardwareController.setShakeEnabled(prefs.shakeToSkip)
             }
         }
     }
@@ -421,7 +482,114 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Equalizer
+    // Equalizer & Audio Playback Settings
+    fun setGaplessPlayback(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setGaplessPlayback(enabled)
+            emitMessage(if (enabled) "Gapless playback enabled" else "Gapless playback turned off")
+        }
+    }
+
+    fun setAudioFocusBehavior(behavior: AudioFocusBehavior) {
+        viewModelScope.launch {
+            repository.setAudioFocusBehavior(behavior)
+            emitMessage("Audio focus: ${behavior.label}")
+        }
+    }
+
+    fun setAppLanguage(language: AppLanguage) {
+        viewModelScope.launch {
+            repository.setAppLanguage(language)
+            emitMessage("Language set to ${language.displayName}")
+        }
+    }
+
+    fun setHideShortSongsSec(seconds: Int) {
+        viewModelScope.launch {
+            repository.setHideShortSongsSec(seconds)
+            emitMessage(if (seconds == 0) "Showing songs of all lengths" else "Hiding songs shorter than ${seconds}s")
+        }
+    }
+
+    fun setFadeOnTrackEnd(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setFadeOnTrackEnd(enabled)
+            emitMessage(if (enabled) "End-of-song sound fade enabled" else "End-of-song fade disabled")
+        }
+    }
+
+    fun setShakeToSkip(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setShakeToSkip(enabled)
+            emitMessage(if (enabled) "Shake device to change song enabled" else "Shake-to-skip disabled")
+        }
+    }
+
+    fun setAlbumGridView(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setAlbumGridView(enabled)
+        }
+    }
+
+    fun setDisallowBluetoothAutoPlay(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setDisallowBluetoothAutoPlay(enabled)
+            emitMessage(if (enabled) "Bluetooth auto-play blocked" else "Bluetooth auto-play allowed")
+        }
+    }
+
+    fun setCustomLockScreen(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setCustomLockScreen(enabled)
+            emitMessage(if (enabled) "Boombox custom lock screen enabled" else "Custom lock screen disabled")
+        }
+    }
+
+    fun setHideDividingLines(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setHideDividingLines(enabled)
+        }
+    }
+
+    // Sleep Timer
+    fun startSleepTimerMinutes(minutes: Int) {
+        sleepTimerJob?.cancel()
+        if (minutes <= 0) {
+            cancelSleepTimer()
+            return
+        }
+        val totalMs = minutes * 60_000L
+        _sleepTimerState.value = SleepTimerState(isActive = true, remainingMs = totalMs, stopAtEndOfSong = false)
+        audioPlayer.refreshGaplessNextTrack()
+        emitMessage("Sleep timer set for $minutes min")
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = totalMs
+            while (remaining > 0L) {
+                delay(1000L)
+                remaining = (remaining - 1000L).coerceAtLeast(0L)
+                _sleepTimerState.value = SleepTimerState(isActive = true, remainingMs = remaining, stopAtEndOfSong = false)
+            }
+            _sleepTimerState.value = SleepTimerState()
+            audioPlayer.fadeOutAndPause()
+            emitMessage("Sleep timer finished — playback paused")
+        }
+    }
+
+    fun startSleepTimerEndOfSong() {
+        sleepTimerJob?.cancel()
+        _sleepTimerState.value = SleepTimerState(isActive = true, remainingMs = 0L, stopAtEndOfSong = true)
+        audioPlayer.refreshGaplessNextTrack()
+        emitMessage("Sleep timer set — will pause after this song")
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        _sleepTimerState.value = SleepTimerState()
+        audioPlayer.refreshGaplessNextTrack()
+        emitMessage("Sleep timer turned off")
+    }
+
     fun setEqEnabled(enabled: Boolean) {
         viewModelScope.launch { repository.setEqEnabled(enabled) }
     }
@@ -501,8 +669,66 @@ class BoomboxViewModel(application: Application) : AndroidViewModel(application)
             PlaylistSortOption.TRACK_COUNT_DESC -> playlists.sortedWith(compareByDescending<PlaylistSummary> { it.trackCount }.thenBy { it.name.lowercase() })
         }
 
+    // DAB Radio Controls & Station Discovery
+    fun updateDabSearchQuery(query: String) {
+        _dabSearchQuery.value = query
+    }
+
+    fun tuneDabStation(station: DabStation, stationList: List<DabStation> = _dabStations.value) {
+        val idx = stationList.indexOfFirst { it.id == station.id }.coerceAtLeast(0)
+        audioPlayer.playDabStation(stationList, idx) { errorMsg ->
+            emitMessage(errorMsg)
+        }
+    }
+
+    fun toggleDabFavorite(stationId: String) {
+        _dabStations.value = _dabStations.value.map { st ->
+            if (st.id == stationId) st.copy(isFavorite = !st.isFavorite) else st
+        }
+    }
+
+    fun scanLiveDabStations(query: String = _dabSearchQuery.value) {
+        if (_isScanningDab.value) return
+        viewModelScope.launch {
+            _isScanningDab.value = true
+            val found = dabRepository.searchLiveDabStations(query)
+            if (found.isNotEmpty()) {
+                val existingUrls = _dabStations.value.map { it.streamUrl }.toSet()
+                val newOnes = found.filter { it.streamUrl !in existingUrls }
+                _dabStations.value = _dabStations.value + newOnes
+                emitMessage("DAB scan complete • ${found.size} live stations available")
+            } else {
+                emitMessage("No new DAB streams found — check internet connection")
+            }
+            _isScanningDab.value = false
+        }
+    }
+
+    fun addCustomDabStation(name: String, streamUrl: String, genre: String) {
+        val cleanName = name.trim()
+        val cleanUrl = streamUrl.trim()
+        if (cleanName.isBlank() || cleanUrl.isBlank()) return
+        val custom = DabStation(
+            id = "custom_dab_${System.currentTimeMillis()}",
+            name = cleanName,
+            ensemble = "Custom DAB+ Stream",
+            frequencyChannel = "Custom URL",
+            genre = genre.trim().ifBlank { "Digital Radio" },
+            bitrateLabel = "Live Stream",
+            streamUrl = cleanUrl,
+            artworkKey = "midnight_synth",
+            isFavorite = true,
+        )
+        _dabStations.value = listOf(custom) + _dabStations.value
+        tuneDabStation(custom, _dabStations.value)
+        emitMessage("Added and tuned to $cleanName")
+    }
+
     override fun onCleared() {
         super.onCleared()
-        audioPlayer.release()
+        sleepTimerJob?.cancel()
+        hardwareController.release()
+        // Intentionally do NOT release audioPlayer here so background playback
+        // keeps running seamlessly via BoomboxPlaybackService!
     }
 }

@@ -400,6 +400,7 @@ fun PlaylistDetailScreen(
     onChangeSort: ((SongSortOption) -> Unit)? = null,
     allLibraryTracks: List<MusicTrack>,
     playbackState: PlaybackState,
+    showDividers: Boolean = false,
     onBack: () -> Unit,
     onPlayTrack: (Int) -> Unit,
     onPlayAll: () -> Unit,
@@ -631,6 +632,7 @@ fun PlaylistDetailScreen(
                     onToggleFavorite = { onToggleFavorite(track) },
                     onMoreClick = { onTrackMore(track) },
                     subtitleOverride = subtitle,
+                    showDivider = showDividers && index < tracks.lastIndex,
                 )
             }
         }

@@ -5,9 +5,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.AppLanguage
+import com.example.data.AudioFocusBehavior
 import com.example.data.EqualizerPreset
 import com.example.data.FolderSortOption
 import com.example.data.PlaylistSortOption
@@ -30,6 +33,16 @@ data class UserPreferences(
     val eqEnabled: Boolean = true,
     val eqPreset: EqualizerPreset = EqualizerPreset.FLAT,
     val eqBandLevelsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val gaplessPlayback: Boolean = true,
+    val audioFocusBehavior: AudioFocusBehavior = AudioFocusBehavior.PAUSE_AND_DUCK,
+    val appLanguage: AppLanguage = AppLanguage.EN_GB,
+    val hideShortSongsSec: Int = 10,
+    val fadeOnTrackEnd: Boolean = false,
+    val shakeToSkip: Boolean = false,
+    val albumGridView: Boolean = false,
+    val disallowBluetoothAutoPlay: Boolean = false,
+    val customLockScreen: Boolean = false,
+    val hideDividingLines: Boolean = true,
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -44,6 +57,16 @@ class UserPreferencesRepository(private val context: Context) {
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val EQ_PRESET = stringPreferencesKey("eq_preset")
         val EQ_BANDS = stringPreferencesKey("eq_bands")
+        val GAPLESS_PLAYBACK = booleanPreferencesKey("gapless_playback")
+        val AUDIO_FOCUS = stringPreferencesKey("audio_focus_behavior")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
+        val HIDE_SHORT_SONGS_SEC = intPreferencesKey("hide_short_songs_sec")
+        val FADE_ON_END = booleanPreferencesKey("fade_on_track_end")
+        val SHAKE_TO_SKIP = booleanPreferencesKey("shake_to_skip")
+        val ALBUM_GRID_VIEW = booleanPreferencesKey("album_grid_view")
+        val DISALLOW_BT_AUTOPLAY = booleanPreferencesKey("disallow_bt_autoplay")
+        val CUSTOM_LOCK_SCREEN = booleanPreferencesKey("custom_lock_screen")
+        val HIDE_DIVIDING_LINES = booleanPreferencesKey("hide_dividing_lines")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.boomboxDataStore.data.map { prefs ->
@@ -64,6 +87,16 @@ class UserPreferencesRepository(private val context: Context) {
             eqEnabled = prefs[Keys.EQ_ENABLED] ?: true,
             eqPreset = EqualizerPreset.fromKey(prefs[Keys.EQ_PRESET]),
             eqBandLevelsDb = rawBands,
+            gaplessPlayback = prefs[Keys.GAPLESS_PLAYBACK] ?: true,
+            audioFocusBehavior = AudioFocusBehavior.fromKey(prefs[Keys.AUDIO_FOCUS]),
+            appLanguage = AppLanguage.fromTag(prefs[Keys.APP_LANGUAGE]),
+            hideShortSongsSec = prefs[Keys.HIDE_SHORT_SONGS_SEC] ?: 10,
+            fadeOnTrackEnd = prefs[Keys.FADE_ON_END] ?: false,
+            shakeToSkip = prefs[Keys.SHAKE_TO_SKIP] ?: false,
+            albumGridView = prefs[Keys.ALBUM_GRID_VIEW] ?: false,
+            disallowBluetoothAutoPlay = prefs[Keys.DISALLOW_BT_AUTOPLAY] ?: false,
+            customLockScreen = prefs[Keys.CUSTOM_LOCK_SCREEN] ?: false,
+            hideDividingLines = prefs[Keys.HIDE_DIVIDING_LINES] ?: true,
         )
     }
 
@@ -107,5 +140,45 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.EQ_PRESET] = preset.key
             prefs[Keys.EQ_BANDS] = bandLevels.joinToString(",") { "%.1f".format(it) }
         }
+    }
+
+    suspend fun setGaplessPlayback(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.GAPLESS_PLAYBACK] = enabled }
+    }
+
+    suspend fun setAudioFocusBehavior(behavior: AudioFocusBehavior) {
+        context.boomboxDataStore.edit { it[Keys.AUDIO_FOCUS] = behavior.key }
+    }
+
+    suspend fun setAppLanguage(language: AppLanguage) {
+        context.boomboxDataStore.edit { it[Keys.APP_LANGUAGE] = language.tag }
+    }
+
+    suspend fun setHideShortSongsSec(seconds: Int) {
+        context.boomboxDataStore.edit { it[Keys.HIDE_SHORT_SONGS_SEC] = seconds.coerceAtLeast(0) }
+    }
+
+    suspend fun setFadeOnTrackEnd(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.FADE_ON_END] = enabled }
+    }
+
+    suspend fun setShakeToSkip(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.SHAKE_TO_SKIP] = enabled }
+    }
+
+    suspend fun setAlbumGridView(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.ALBUM_GRID_VIEW] = enabled }
+    }
+
+    suspend fun setDisallowBluetoothAutoPlay(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.DISALLOW_BT_AUTOPLAY] = enabled }
+    }
+
+    suspend fun setCustomLockScreen(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.CUSTOM_LOCK_SCREEN] = enabled }
+    }
+
+    suspend fun setHideDividingLines(enabled: Boolean) {
+        context.boomboxDataStore.edit { it[Keys.HIDE_DIVIDING_LINES] = enabled }
     }
 }

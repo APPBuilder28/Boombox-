@@ -44,6 +44,7 @@ fun SongsTabScreen(
     songs: List<MusicTrack>,
     playbackState: PlaybackState,
     sortOption: SongSortOption,
+    showDividers: Boolean = false,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     onChangeSort: (SongSortOption) -> Unit,
@@ -159,6 +160,7 @@ fun SongsTabScreen(
                         onToggleFavorite = { onToggleFavorite(track) },
                         onMoreClick = { onTrackMore(track) },
                         subtitleOverride = subtitle,
+                        showDivider = showDividers && index < songs.lastIndex,
                     )
                 }
             }

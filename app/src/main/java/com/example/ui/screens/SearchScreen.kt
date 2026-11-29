@@ -57,6 +57,7 @@ fun SearchScreen(
     filter: SearchFilter,
     results: SearchResults,
     playbackState: PlaybackState,
+    showDividers: Boolean = false,
     onQueryChange: (String) -> Unit,
     onFilterChange: (SearchFilter) -> Unit,
     onClose: () -> Unit,
@@ -175,6 +176,7 @@ fun SearchScreen(
                                 onClick = { onPlayTrack(results.tracks, index) },
                                 onToggleFavorite = { onToggleFavorite(track) },
                                 onMoreClick = { onTrackMore(track) },
+                                showDivider = showDividers && index < results.tracks.lastIndex,
                             )
                         }
                     }

@@ -1,7 +1,11 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.CreateNewFolder
@@ -45,6 +50,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.QueueMusic
+import androidx.compose.material.icons.outlined.Radio
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.DrawerValue
@@ -94,11 +100,14 @@ import com.example.ui.components.DeleteTrackDialog
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.TrackContextMenuSheet
 import com.example.ui.components.TrackPropertiesDialog
+import com.example.ui.screens.DabRadioTabScreen
 import com.example.ui.screens.EqualizerScreen
 import com.example.ui.screens.FavoritesTabScreen
 import com.example.ui.screens.FolderDetailScreen
 import com.example.ui.screens.FoldersTabScreen
+import com.example.ui.screens.FullScreenVisualizerScreen
 import com.example.ui.screens.HelpScreen
+import com.example.ui.screens.LockScreenPlayerOverlay
 import com.example.ui.screens.NowPlayingScreen
 import com.example.ui.screens.PlaylistDetailScreen
 import com.example.ui.screens.PlaylistsTabScreen
@@ -111,6 +120,7 @@ import kotlinx.coroutines.launch
 private sealed interface FullScreenOverlay {
     data object None : FullScreenOverlay
     data object NowPlaying : FullScreenOverlay
+    data object Visualizer : FullScreenOverlay
     data object Search : FullScreenOverlay
     data object Settings : FullScreenOverlay
     data object Equalizer : FullScreenOverlay
@@ -127,6 +137,9 @@ private sealed interface ActivePlaylistDetail {
 fun BoomboxApp(
     viewModel: BoomboxViewModel,
     isDarkTheme: Boolean,
+    showLockScreenOverlay: Boolean = false,
+    onShowLockScreenOverlay: () -> Unit = {},
+    onDismissLockScreenOverlay: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -135,7 +148,13 @@ fun BoomboxApp(
 
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val equalizerState by viewModel.equalizerState.collectAsStateWithLifecycle()
+    val visualizerFrame by viewModel.visualizerFrame.collectAsStateWithLifecycle()
+    val dabStations by viewModel.dabStations.collectAsStateWithLifecycle()
+    val dabSearchQuery by viewModel.dabSearchQuery.collectAsStateWithLifecycle()
+    val isScanningDab by viewModel.isScanningDab.collectAsStateWithLifecycle()
+    val showDividers = !preferences.hideDividingLines
     val visibleFolders by viewModel.visibleFolders.collectAsStateWithLifecycle()
     val allFolders by viewModel.allFoldersIncludingHidden.collectAsStateWithLifecycle()
     val visibleSongs by viewModel.visibleSongs.collectAsStateWithLifecycle()
@@ -155,6 +174,8 @@ fun BoomboxApp(
     var playlistDetailSort by remember { mutableStateOf(com.example.data.SongSortOption.TITLE_ASC) }
     var overlay by remember { mutableStateOf<FullScreenOverlay>(FullScreenOverlay.None) }
     var returnOverlayAfterEq by remember { mutableStateOf<FullScreenOverlay>(FullScreenOverlay.None) }
+    var returnOverlayAfterVisualizer by remember { mutableStateOf<FullScreenOverlay>(FullScreenOverlay.NowPlaying) }
+    var askedNotificationPermission by remember { mutableStateOf(false) }
 
     // Track context menu & modal states
     var contextMenuTrack by remember { mutableStateOf<MusicTrack?>(null) }
@@ -162,6 +183,27 @@ fun BoomboxApp(
     var addToPlaylistTrack by remember { mutableStateOf<MusicTrack?>(null) }
     var propertiesTrack by remember { mutableStateOf<MusicTrack?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<MusicTrack?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    // Politely request POST_NOTIFICATIONS on Android 13+ when playback begins so background media controls appear
+    LaunchedEffect(playbackState.isPlaying, playbackState.isBuffering) {
+        if ((playbackState.isPlaying || playbackState.isBuffering) &&
+            !askedNotificationPermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            askedNotificationPermission = true
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -401,7 +443,13 @@ fun BoomboxApp(
                                     onOpenNowPlaying = { overlay = FullScreenOverlay.NowPlaying },
                                     onTogglePlayPause = viewModel::togglePlayPause,
                                     onToggleFavorite = {
-                                        playbackState.currentTrack?.let(viewModel::toggleFavorite)
+                                        playbackState.currentTrack?.let { current ->
+                                            if (playbackState.isLiveStream) {
+                                                viewModel.toggleDabFavorite(current.id)
+                                            } else {
+                                                viewModel.toggleFavorite(current)
+                                            }
+                                        }
                                     },
                                     onSwipeNext = viewModel::skipNext,
                                     onSwipePrevious = viewModel::skipPrevious,
@@ -491,6 +539,7 @@ fun BoomboxApp(
                                             sortOption = preferences.songSortOption,
                                             onChangeSort = viewModel::setSongSort,
                                             playbackState = playbackState,
+                                            showDividers = showDividers,
                                             onBack = { activeFolderPath = null },
                                             onPlayTrack = { idx ->
                                                 viewModel.playTrackList(folderTracks, idx, openedFolder.folderName)
@@ -512,6 +561,7 @@ fun BoomboxApp(
                                         FoldersTabScreen(
                                             folders = visibleFolders,
                                             sortOption = preferences.folderSortOption,
+                                            useGridView = preferences.albumGridView,
                                             isRefreshing = isScanning,
                                             onRefresh = { viewModel.rescanMedia(showToast = true) },
                                             onChangeSort = viewModel::setFolderSort,
@@ -527,6 +577,7 @@ fun BoomboxApp(
                                         songs = visibleSongs,
                                         playbackState = playbackState,
                                         sortOption = preferences.songSortOption,
+                                        showDividers = showDividers,
                                         isRefreshing = isScanning,
                                         onRefresh = { viewModel.rescanMedia(showToast = true) },
                                         onChangeSort = viewModel::setSongSort,
@@ -550,6 +601,7 @@ fun BoomboxApp(
                                         sortOption = preferences.favoritesSortOption,
                                         onChangeSort = viewModel::setFavoritesSort,
                                         playbackState = playbackState,
+                                        showDividers = showDividers,
                                         onPlayIndex = { idx ->
                                             viewModel.playTrackList(favoriteSongs, idx, "Favorites")
                                         },
@@ -580,6 +632,7 @@ fun BoomboxApp(
                                                 sortOption = null,
                                                 allLibraryTracks = visibleSongs,
                                                 playbackState = playbackState,
+                                                showDividers = showDividers,
                                                 onBack = { activePlaylistDetail = null },
                                                 onPlayTrack = { idx ->
                                                     viewModel.playTrackList(rawSmartTracks, idx, playlistDetail.type.title)
@@ -613,6 +666,7 @@ fun BoomboxApp(
                                                     onChangeSort = { playlistDetailSort = it },
                                                     allLibraryTracks = visibleSongs,
                                                     playbackState = playbackState,
+                                                    showDividers = showDividers,
                                                     onBack = { activePlaylistDetail = null },
                                                     onPlayTrack = { idx ->
                                                         viewModel.playTrackList(plTracks, idx, pl.name)
@@ -654,6 +708,28 @@ fun BoomboxApp(
                                         }
                                     }
                                 }
+
+                                MainTab.DAB -> {
+                                    DabRadioTabScreen(
+                                        stations = dabStations,
+                                        playbackState = playbackState,
+                                        searchQuery = dabSearchQuery,
+                                        isScanning = isScanningDab,
+                                        showDividers = showDividers,
+                                        onSearchQueryChange = viewModel::updateDabSearchQuery,
+                                        onScanLiveStations = { viewModel.scanLiveDabStations() },
+                                        onTuneStation = { station, list -> viewModel.tuneDabStation(station, list) },
+                                        onToggleFavorite = viewModel::toggleDabFavorite,
+                                        onAddCustomStation = viewModel::addCustomDabStation,
+                                        onTogglePlayPause = viewModel::togglePlayPause,
+                                        onSkipNext = viewModel::skipNext,
+                                        onSkipPrevious = viewModel::skipPrevious,
+                                        onOpenVisualizer = {
+                                            returnOverlayAfterVisualizer = FullScreenOverlay.None
+                                            overlay = FullScreenOverlay.Visualizer
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -668,6 +744,12 @@ fun BoomboxApp(
             ) {
                 NowPlayingScreen(
                     playbackState = playbackState,
+                    sleepTimerState = sleepTimerState,
+                    onCancelSleepTimer = viewModel::cancelSleepTimer,
+                    onOpenFullScreenVisualizer = {
+                        returnOverlayAfterVisualizer = FullScreenOverlay.NowPlaying
+                        overlay = FullScreenOverlay.Visualizer
+                    },
                     onClose = { overlay = FullScreenOverlay.None },
                     onTogglePlayPause = viewModel::togglePlayPause,
                     onSkipNext = viewModel::skipNext,
@@ -675,7 +757,13 @@ fun BoomboxApp(
                     onSeekTo = viewModel::seekTo,
                     onToggleRepeat = viewModel::toggleRepeatMode,
                     onToggleShuffle = viewModel::toggleShuffle,
-                    onToggleFavorite = viewModel::toggleFavorite,
+                    onToggleFavorite = { track ->
+                        if (playbackState.isLiveStream) {
+                            viewModel.toggleDabFavorite(track.id)
+                        } else {
+                            viewModel.toggleFavorite(track)
+                        }
+                    },
                     onVolumeChange = viewModel::setVolumeFraction,
                     onToggleMute = viewModel::toggleMute,
                     onSpeedChange = viewModel::setPlaybackSpeed,
@@ -689,6 +777,21 @@ fun BoomboxApp(
             }
 
             AnimatedVisibility(
+                visible = overlay == FullScreenOverlay.Visualizer,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                FullScreenVisualizerScreen(
+                    playbackState = playbackState,
+                    visualizerFrame = visualizerFrame,
+                    onExitFullScreen = { overlay = returnOverlayAfterVisualizer },
+                    onTogglePlayPause = viewModel::togglePlayPause,
+                    onSkipNext = viewModel::skipNext,
+                    onSkipPrevious = viewModel::skipPrevious,
+                )
+            }
+
+            AnimatedVisibility(
                 visible = overlay == FullScreenOverlay.Search,
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -698,6 +801,7 @@ fun BoomboxApp(
                     filter = searchFilter,
                     results = searchResults,
                     playbackState = playbackState,
+                    showDividers = showDividers,
                     onQueryChange = viewModel::updateSearchQuery,
                     onFilterChange = viewModel::updateSearchFilter,
                     onClose = { overlay = FullScreenOverlay.None },
@@ -729,6 +833,7 @@ fun BoomboxApp(
             ) {
                 SettingsScreen(
                     preferences = preferences,
+                    sleepTimerState = sleepTimerState,
                     isDarkActive = isDarkTheme,
                     allFolders = allFolders,
                     onBack = { overlay = FullScreenOverlay.None },
@@ -737,6 +842,20 @@ fun BoomboxApp(
                     onToggleFolderHidden = viewModel::setFolderHidden,
                     onSelectFolderSort = viewModel::setFolderSort,
                     onSelectSongSort = viewModel::setSongSort,
+                    onSelectAudioFocus = viewModel::setAudioFocusBehavior,
+                    onSelectLanguage = viewModel::setAppLanguage,
+                    onSelectHideShortSongsSec = viewModel::setHideShortSongsSec,
+                    onStartSleepTimerMinutes = viewModel::startSleepTimerMinutes,
+                    onStartSleepTimerEndOfSong = viewModel::startSleepTimerEndOfSong,
+                    onCancelSleepTimer = viewModel::cancelSleepTimer,
+                    onToggleFadeOnTrackEnd = viewModel::setFadeOnTrackEnd,
+                    onToggleShakeToSkip = viewModel::setShakeToSkip,
+                    onToggleAlbumGridView = viewModel::setAlbumGridView,
+                    onToggleDisallowBluetoothAutoPlay = viewModel::setDisallowBluetoothAutoPlay,
+                    onToggleCustomLockScreen = viewModel::setCustomLockScreen,
+                    onPreviewLockScreen = onShowLockScreenOverlay,
+                    onToggleHideDividingLines = viewModel::setHideDividingLines,
+                    onToggleGaplessPlayback = viewModel::setGaplessPlayback,
                     onOpenEqualizer = {
                         returnOverlayAfterEq = FullScreenOverlay.Settings
                         overlay = FullScreenOverlay.Equalizer
@@ -767,6 +886,21 @@ fun BoomboxApp(
             ) {
                 HelpScreen(
                     onBack = { overlay = FullScreenOverlay.None },
+                )
+            }
+
+            // Custom Lock Screen Player Overlay
+            AnimatedVisibility(
+                visible = showLockScreenOverlay,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                LockScreenPlayerOverlay(
+                    playbackState = playbackState,
+                    onTogglePlayPause = viewModel::togglePlayPause,
+                    onSkipNext = viewModel::skipNext,
+                    onSkipPrevious = viewModel::skipPrevious,
+                    onUnlock = onDismissLockScreenOverlay,
                 )
             }
         }
@@ -832,4 +966,5 @@ private fun tabIcon(tab: MainTab, selected: Boolean) = when (tab) {
     MainTab.SONGS -> if (selected) Icons.Filled.MusicNote else Icons.Outlined.MusicNote
     MainTab.FAVORITES -> if (selected) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder
     MainTab.PLAYLISTS -> if (selected) Icons.Filled.QueueMusic else Icons.Outlined.QueueMusic
+    MainTab.DAB -> if (selected) Icons.Filled.Radio else Icons.Outlined.Radio
 }

@@ -35,8 +35,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
@@ -47,9 +49,12 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -78,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.MusicTrack
 import com.example.data.PlaybackState
 import com.example.data.RepeatMode
+import com.example.data.SleepTimerState
 import com.example.data.formatDuration
 import com.example.ui.components.artworkDrawableForKey
 import kotlin.math.roundToInt
@@ -87,6 +93,9 @@ private val PlaybackSpeeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 @Composable
 fun NowPlayingScreen(
     playbackState: PlaybackState,
+    sleepTimerState: SleepTimerState = SleepTimerState(),
+    onCancelSleepTimer: () -> Unit = {},
+    onOpenFullScreenVisualizer: () -> Unit = {},
     onClose: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
@@ -181,7 +190,7 @@ fun NowPlayingScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = "NOW PLAYING",
+                            text = if (playbackState.isLiveStream) "LIVE DAB+ RADIO" else "NOW PLAYING",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -191,6 +200,19 @@ fun NowPlayingScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onOpenFullScreenVisualizer,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("now_playing_fullscreen_btn"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Fullscreen,
+                            contentDescription = "Open full screen beat visualizer",
+                            tint = MaterialTheme.colorScheme.primary,
                         )
                     }
 
@@ -206,16 +228,57 @@ fun NowPlayingScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = { onOpenTrackMenu(track) },
+                    if (!playbackState.isLiveStream) {
+                        IconButton(
+                            onClick = { onOpenTrackMenu(track) },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("now_playing_more_btn"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "Track options",
+                            )
+                        }
+                    }
+                }
+
+                if (sleepTimerState.isActive) {
+                    Surface(
+                        onClick = onCancelSleepTimer,
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("now_playing_more_btn"),
+                            .padding(bottom = 8.dp)
+                            .testTag("now_playing_sleep_timer_chip"),
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.MoreVert,
-                            contentDescription = "Track options",
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Timer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (sleepTimerState.stopAtEndOfSong) {
+                                    "Sleep timer • End of song"
+                                } else {
+                                    "Sleep timer • ${formatDuration(sleepTimerState.remainingMs)}"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Cancel sleep timer",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
                     }
                 }
 
@@ -259,6 +322,36 @@ fun NowPlayingScreen(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
+
+                    // Full-Screen Visualizer Launcher Pill on Album Art
+                    Surface(
+                        onClick = onOpenFullScreenVisualizer,
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        border = BorderStroke(1.dp, Color(0xFF42D9FF).copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(12.dp)
+                            .testTag("now_playing_artwork_fullscreen_pill"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Fullscreen,
+                                contentDescription = null,
+                                tint = Color(0xFF42D9FF),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Full Screen FX",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -323,44 +416,85 @@ fun NowPlayingScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Progress Slider with Seek
-                Slider(
-                    value = displayPosMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                    onValueChange = {
-                        isScrubbing = true
-                        scrubPositionMs = it
-                    },
-                    onValueChangeFinished = {
-                        onSeekTo(scrubPositionMs.toLong())
-                        isScrubbing = false
-                    },
-                    valueRange = 0f..durationMs.toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("now_playing_seek_slider"),
-                )
+                // Progress Slider with Seek (or Live DAB+ Status Bar)
+                if (playbackState.isLiveStream) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    if (playbackState.isBuffering) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { if (playbackState.isPlaying) 1f else 0f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (playbackState.isBuffering) "Connecting to DAB+..." else formatDuration(playbackState.positionMs),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "LIVE BROADCAST",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                } else {
+                    Slider(
+                        value = displayPosMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                        onValueChange = {
+                            isScrubbing = true
+                            scrubPositionMs = it
+                        },
+                        onValueChangeFinished = {
+                            onSeekTo(scrubPositionMs.toLong())
+                            isScrubbing = false
+                        },
+                        valueRange = 0f..durationMs.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("now_playing_seek_slider"),
+                    )
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = formatDuration(displayPosMs),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = formatDuration(durationMs),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = formatDuration(displayPosMs),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = formatDuration(durationMs),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -373,6 +507,7 @@ fun NowPlayingScreen(
                 ) {
                     IconButton(
                         onClick = onToggleShuffle,
+                        enabled = !playbackState.isLiveStream,
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("now_playing_shuffle"),
@@ -380,10 +515,12 @@ fun NowPlayingScreen(
                         Icon(
                             imageVector = Icons.Filled.Shuffle,
                             contentDescription = "Toggle shuffle",
-                            tint = if (playbackState.isShuffleEnabled) {
+                            tint = if (playbackState.isShuffleEnabled && !playbackState.isLiveStream) {
                                 MaterialTheme.colorScheme.primary
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                    alpha = if (playbackState.isLiveStream) 0.35f else 1f,
+                                )
                             },
                             modifier = Modifier.size(24.dp),
                         )
@@ -397,7 +534,7 @@ fun NowPlayingScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.SkipPrevious,
-                            contentDescription = "Previous track",
+                            contentDescription = if (playbackState.isLiveStream) "Previous station" else "Previous track",
                             modifier = Modifier.size(34.dp),
                         )
                     }
@@ -412,11 +549,21 @@ fun NowPlayingScreen(
                             .size(72.dp)
                             .testTag("now_playing_play_pause"),
                     ) {
-                        Icon(
-                            imageVector = if (playbackState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (playbackState.isPlaying) "Pause" else "Play",
-                            modifier = Modifier.padding(18.dp),
-                        )
+                        if (playbackState.isBuffering) {
+                            Box(contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 3.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(30.dp),
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = if (playbackState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (playbackState.isPlaying) "Pause" else "Play",
+                                modifier = Modifier.padding(18.dp),
+                            )
+                        }
                     }
 
                     IconButton(

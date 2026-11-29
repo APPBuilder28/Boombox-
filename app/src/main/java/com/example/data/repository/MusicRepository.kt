@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import com.example.data.AppLanguage
+import com.example.data.AudioFocusBehavior
 import com.example.data.EqualizerPreset
 import com.example.data.FolderSortOption
 import com.example.data.MusicTrack
@@ -142,4 +144,14 @@ class MusicRepository(
     suspend fun setEqEnabled(enabled: Boolean) = prefsRepo.setEqEnabled(enabled)
     suspend fun setEqPresetAndBands(preset: EqualizerPreset, bandLevels: List<Float>) =
         prefsRepo.setEqPresetAndBands(preset, bandLevels)
+    suspend fun setGaplessPlayback(enabled: Boolean) = prefsRepo.setGaplessPlayback(enabled)
+    suspend fun setAudioFocusBehavior(behavior: AudioFocusBehavior) = prefsRepo.setAudioFocusBehavior(behavior)
+    suspend fun setAppLanguage(language: AppLanguage) = prefsRepo.setAppLanguage(language)
+    suspend fun setHideShortSongsSec(seconds: Int) = prefsRepo.setHideShortSongsSec(seconds)
+    suspend fun setFadeOnTrackEnd(enabled: Boolean) = prefsRepo.setFadeOnTrackEnd(enabled)
+    suspend fun setShakeToSkip(enabled: Boolean) = prefsRepo.setShakeToSkip(enabled)
+    suspend fun setAlbumGridView(enabled: Boolean) = prefsRepo.setAlbumGridView(enabled)
+    suspend fun setDisallowBluetoothAutoPlay(enabled: Boolean) = prefsRepo.setDisallowBluetoothAutoPlay(enabled)
+    suspend fun setCustomLockScreen(enabled: Boolean) = prefsRepo.setCustomLockScreen(enabled)
+    suspend fun setHideDividingLines(enabled: Boolean) = prefsRepo.setHideDividingLines(enabled)
 }

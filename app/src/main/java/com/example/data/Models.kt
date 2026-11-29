@@ -5,7 +5,82 @@ enum class MainTab(val title: String) {
     SONGS("Songs"),
     FAVORITES("Favorites"),
     PLAYLISTS("Playlists"),
+    DAB("DAB"),
 }
+
+data class DabStation(
+    val id: String,
+    val name: String,
+    val ensemble: String,
+    val frequencyChannel: String,
+    val genre: String,
+    val bitrateLabel: String,
+    val streamUrl: String,
+    val artworkKey: String = "midnight_synth",
+    val isFavorite: Boolean = false,
+)
+
+enum class VisualizerPreset(val title: String, val subtitle: String) {
+    AMBIENCE_X("Ambience : X Marks the Spot", "Electric cyan plasma crossbeams"),
+    PLASMA_ALCHEMY("Alchemy : Neon Nebula", "Violet & cyan beat shockwaves"),
+    SOLAR_FLARE("Battery : Solar Flare", "Molten amber lightning arcs"),
+    EMERALD_PULSE("Scope : Emerald Pulse", "High-voltage emerald waveforms");
+
+    fun next(): VisualizerPreset = entries[(ordinal + 1) % entries.size]
+    fun previous(): VisualizerPreset = entries[(ordinal - 1 + entries.size) % entries.size]
+}
+
+data class VisualizerFrame(
+    val beatEnergy: Float = 0f,
+    val bassEnergy: Float = 0f,
+    val midEnergy: Float = 0f,
+    val highEnergy: Float = 0f,
+    val waveform: List<Float> = List(64) { 0f },
+    val isActive: Boolean = false,
+)
+
+enum class AudioFocusBehavior(val key: String, val label: String, val subtitle: String) {
+    PAUSE_AND_DUCK(
+        key = "pause_duck",
+        label = "Pause • Lower volume for short sounds",
+        subtitle = "Pauses for calls/media and ducks volume for notifications",
+    ),
+    PAUSE_ONLY(
+        key = "pause_only",
+        label = "Pause for all interruptions",
+        subtitle = "Pauses playback whenever another app plays audio",
+    ),
+    IGNORE(
+        key = "ignore",
+        label = "Do not pause (ignore focus)",
+        subtitle = "Keep playing alongside notifications and other apps",
+    );
+
+    companion object {
+        fun fromKey(key: String?): AudioFocusBehavior =
+            entries.firstOrNull { it.key == key } ?: PAUSE_AND_DUCK
+    }
+}
+
+enum class AppLanguage(val tag: String, val displayName: String) {
+    EN_GB("en-GB", "English (United Kingdom)"),
+    EN_US("en-US", "English (United States)"),
+    ES("es", "Español"),
+    FR("fr", "Français"),
+    DE("de", "Deutsch"),
+    PT("pt-BR", "Português (Brasil)");
+
+    companion object {
+        fun fromTag(tag: String?): AppLanguage =
+            entries.firstOrNull { it.tag == tag } ?: EN_GB
+    }
+}
+
+data class SleepTimerState(
+    val isActive: Boolean = false,
+    val remainingMs: Long = 0L,
+    val stopAtEndOfSong: Boolean = false,
+)
 
 enum class RepeatMode(val label: String) {
     OFF("Repeat Off"),
@@ -145,6 +220,11 @@ data class PlaybackState(
     val queue: List<MusicTrack> = emptyList(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isLiveStream: Boolean = false,
+    val activeDabStation: DabStation? = null,
+    val dabStations: List<DabStation> = emptyList(),
+    val dabIndex: Int = -1,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val repeatMode: RepeatMode = RepeatMode.OFF,

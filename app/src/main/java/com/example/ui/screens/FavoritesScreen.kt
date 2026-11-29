@@ -43,6 +43,7 @@ fun FavoritesTabScreen(
     sortOption: SongSortOption,
     onChangeSort: (SongSortOption) -> Unit,
     playbackState: PlaybackState,
+    showDividers: Boolean = false,
     onPlayIndex: (Int) -> Unit,
     onPlayAll: () -> Unit,
     onShuffleAll: () -> Unit,
@@ -151,6 +152,7 @@ fun FavoritesTabScreen(
                     onToggleFavorite = { onToggleFavorite(track) },
                     onMoreClick = { onTrackMore(track) },
                     subtitleOverride = subtitle,
+                    showDivider = showDividers && index < favorites.lastIndex,
                 )
             }
         }
