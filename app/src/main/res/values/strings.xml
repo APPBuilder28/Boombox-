@@ -15,4 +15,14 @@
     <string name="now_playing_label">Now Playing</string>
     <string name="smart_most_played">Most Played</string>
     <string name="smart_recently_added">Recently Added</string>
+    <string name="notif_channel_playback_name">Boombox Media Controls</string>
+    <string name="notif_channel_playback_desc">Now playing media tile with previous, play/pause, and next controls</string>
+    <string name="notif_action_previous">Previous</string>
+    <string name="notif_action_play">Play</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_action_next">Next</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="qs_tile_label">Boombox</string>
+    <string name="qs_tile_subtitle_idle">Tap to open</string>
+    <string name="qs_tile_subtitle_paused">Paused</string>
 </resources>

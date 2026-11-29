@@ -442,11 +442,11 @@ class AudioSynthesizerAndScanner(private val context: Context) {
                         out = out,
                         depth = depth + 1,
                     )
-                } else if (mime.startsWith("audio/") || isSupportedAudioFile(displayName)) {
+                } else if (isSupportedMimeType(mime) || isSupportedAudioFile(displayName)) {
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                     val trackId = "saf_${docUri.toString().hashCode()}"
                     val prev = existingMap[trackId]
-                    val (metaTitle, metaArtist, metaAlbum, metaDuration) = extractUriMetadata(docUri)
+                    val (metaTitle, metaArtist, metaAlbum, metaDuration) = extractUriMetadata(docUri, displayName)
 
                     out += TrackEntity(
                         id = trackId,
@@ -487,8 +487,9 @@ class AudioSynthesizerAndScanner(private val context: Context) {
     )
 
     private fun extractFileMetadata(file: File): AudioMeta {
+        val isWma = file.name.lowercase().let { it.endsWith(".wma") || it.endsWith(".asf") }
         val retriever = MediaMetadataRetriever()
-        return try {
+        val systemMeta = try {
             retriever.setDataSource(file.absolutePath)
             AudioMeta(
                 title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),
@@ -501,11 +502,22 @@ class AudioSynthesizerAndScanner(private val context: Context) {
         } finally {
             runCatching { retriever.release() }
         }
+        if (isWma && (systemMeta.durationMs <= 0L || systemMeta.title.isNullOrBlank())) {
+            val asf = WmaAsfMetadataParser.parseFile(file)
+            return AudioMeta(
+                title = systemMeta.title ?: asf.title,
+                artist = systemMeta.artist ?: asf.artist,
+                album = systemMeta.album ?: asf.album,
+                durationMs = if (systemMeta.durationMs > 0L) systemMeta.durationMs else asf.durationMs,
+            )
+        }
+        return systemMeta
     }
 
-    private fun extractUriMetadata(uri: Uri): AudioMeta {
+    private fun extractUriMetadata(uri: Uri, displayName: String = ""): AudioMeta {
+        val isWma = displayName.lowercase().let { it.endsWith(".wma") || it.endsWith(".asf") }
         val retriever = MediaMetadataRetriever()
-        return try {
+        val systemMeta = try {
             retriever.setDataSource(context, uri)
             AudioMeta(
                 title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),
@@ -518,13 +530,32 @@ class AudioSynthesizerAndScanner(private val context: Context) {
         } finally {
             runCatching { retriever.release() }
         }
+        if (isWma && (systemMeta.durationMs <= 0L || systemMeta.title.isNullOrBlank())) {
+            val asf = WmaAsfMetadataParser.parseUri(context, uri)
+            return AudioMeta(
+                title = systemMeta.title ?: asf.title,
+                artist = systemMeta.artist ?: asf.artist,
+                album = systemMeta.album ?: asf.album,
+                durationMs = if (systemMeta.durationMs > 0L) systemMeta.durationMs else asf.durationMs,
+            )
+        }
+        return systemMeta
+    }
+
+    private fun isSupportedMimeType(mime: String): Boolean {
+        val lower = mime.lowercase()
+        return lower.startsWith("audio/") ||
+            lower == "application/vnd.ms-asf" ||
+            lower == "video/x-ms-asf"
     }
 
     private fun isSupportedAudioFile(name: String): Boolean {
         val lower = name.lowercase()
         return lower.endsWith(".mp3") || lower.endsWith(".wav") ||
             lower.endsWith(".m4a") || lower.endsWith(".ogg") ||
-            lower.endsWith(".flac") || lower.endsWith(".aac") || lower.endsWith(".opus")
+            lower.endsWith(".flac") || lower.endsWith(".aac") ||
+            lower.endsWith(".opus") || lower.endsWith(".wma") ||
+            lower.endsWith(".asf")
     }
 
     private fun guessMimeType(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
@@ -532,6 +563,8 @@ class AudioSynthesizerAndScanner(private val context: Context) {
         "m4a", "aac" -> "audio/mp4"
         "ogg", "opus" -> "audio/ogg"
         "flac" -> "audio/flac"
+        "wma" -> "audio/x-ms-wma"
+        "asf" -> "audio/x-ms-asf"
         else -> "audio/wav"
     }
 

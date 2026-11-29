@@ -53,11 +53,66 @@ class BoomboxAudioPlayer(
     private var preparedNextIndex: Int? = null
     private var isNextPrepared: Boolean = false
     private var equalizer: Equalizer? = null
+    private var useVlcForCurrentTrack: Boolean = false
+    private var pendingVlcTrack: MusicTrack? = null
+    private var pendingVlcIndex: Int = -1
+    private var pendingVlcAutoPlay: Boolean = true
     private var progressJob: Job? = null
     private var visualizerJob: Job? = null
     private var fadeJob: Job? = null
     private var unmutedVolumeFraction: Float = 0.7f
     private var onStreamErrorCallback: ((String) -> Unit)? = null
+
+    private val vlcBackend: WmaVlcPlayerBackend by lazy {
+        WmaVlcPlayerBackend(
+            context = context,
+            onPreparedOrPlaying = { reportedDurationMs ->
+                val track = pendingVlcTrack ?: _playbackState.value.currentTrack ?: return@WmaVlcPlayerBackend
+                val actualDuration = reportedDurationMs.takeIf { it > 0L } ?: track.durationMs
+                isDucked = false
+                applyEffectivePlayerVolume()
+                _playbackState.update {
+                    it.copy(
+                        currentTrack = track,
+                        currentIndex = pendingVlcIndex.takeIf { idx -> idx >= 0 } ?: it.currentIndex,
+                        durationMs = actualDuration,
+                        positionMs = 0L,
+                        isPlaying = pendingVlcAutoPlay,
+                        isLiveStream = false,
+                        isBuffering = false,
+                        activeDabStation = null,
+                    )
+                }
+                if (pendingVlcAutoPlay) {
+                    onTrackStarted(track.id)
+                    syncForegroundService(isPlayingOrBuffering = true)
+                    startProgressTicker()
+                    startVisualizerTicker()
+                }
+            },
+            onDurationChanged = { reportedDurationMs ->
+                if (useVlcForCurrentTrack && reportedDurationMs > 0L) {
+                    _playbackState.update { it.copy(durationMs = reportedDurationMs) }
+                    if (_playbackState.value.currentTrack != null) {
+                        syncForegroundService(isPlayingOrBuffering = _playbackState.value.isPlaying)
+                    }
+                }
+            },
+            onCompleted = {
+                if (useVlcForCurrentTrack) {
+                    handleTrackCompleted()
+                }
+            },
+            onError = {
+                if (useVlcForCurrentTrack) {
+                    _playbackState.update { it.copy(isPlaying = false, isBuffering = false) }
+                    stopProgressTicker()
+                    stopVisualizerTicker()
+                    syncForegroundService(isPlayingOrBuffering = false)
+                }
+            },
+        )
+    }
 
     // WAV PCM direct reader for zero-permission exact waveform & beat analysis
     private var wavFilePath: String? = null
@@ -347,8 +402,7 @@ class BoomboxAudioPlayer(
         }
 
         if (state.currentTrack == null) return
-        val mp = mediaPlayer
-        if (mp == null) {
+        if (!useVlcForCurrentTrack && mediaPlayer == null) {
             val idx = state.currentIndex.takeIf { it in state.queue.indices } ?: 0
             startTrackAtIndex(idx, autoPlay = true)
             return
@@ -361,6 +415,26 @@ class BoomboxAudioPlayer(
         }
     }
 
+    fun resumePlayback() {
+        val state = _playbackState.value
+        if (state.isPlaying) return
+        if (state.isLiveStream) {
+            val stations = state.dabStations
+            val idx = state.dabIndex
+            if (stations.isNotEmpty() && idx in stations.indices) {
+                playDabStation(stations, idx) { msg -> onStreamErrorCallback?.invoke(msg) }
+            }
+            return
+        }
+        if (state.currentTrack == null) return
+        if (!useVlcForCurrentTrack && mediaPlayer == null) {
+            val idx = state.currentIndex.takeIf { it in state.queue.indices } ?: 0
+            startTrackAtIndex(idx, autoPlay = true)
+            return
+        }
+        resumeInternal()
+    }
+
     fun pausePlayback() {
         pausedByAudioFocus = false
         pauseInternal()
@@ -371,13 +445,15 @@ class BoomboxAudioPlayer(
         pausedByAudioFocus = false
         if (!_playbackState.value.isPlaying) {
             runCatching { if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause() }
+            if (useVlcForCurrentTrack && vlcBackend.isPlaying) {
+                vlcBackend.pause()
+            }
         }
     }
 
     fun fadeOutAndPause() {
         fadeJob?.cancel()
-        val mp = mediaPlayer
-        if (mp == null || !_playbackState.value.isPlaying) {
+        if (!_playbackState.value.isPlaying || (!useVlcForCurrentTrack && mediaPlayer == null)) {
             pausePlayback()
             return
         }
@@ -386,7 +462,11 @@ class BoomboxAudioPlayer(
             val steps = 15
             for (i in steps downTo 1) {
                 val v = startVol * (i.toFloat() / steps.toFloat())
-                runCatching { mp.setVolume(v, v) }
+                if (useVlcForCurrentTrack) {
+                    vlcBackend.applyVolume(v)
+                } else {
+                    runCatching { mediaPlayer?.setVolume(v, v) }
+                }
                 delay(100L)
             }
             pausePlayback()
@@ -399,6 +479,9 @@ class BoomboxAudioPlayer(
         if (_playbackState.value.isLiveStream) {
             releaseMediaPlayer()
             _playbackState.update { it.copy(isPlaying = false, isBuffering = false) }
+        } else if (useVlcForCurrentTrack) {
+            vlcBackend.pause()
+            _playbackState.update { it.copy(isPlaying = false) }
         } else {
             runCatching { mediaPlayer?.pause() }
             _playbackState.update { it.copy(isPlaying = false) }
@@ -414,6 +497,18 @@ class BoomboxAudioPlayer(
             if (st.dabStations.isNotEmpty() && st.dabIndex in st.dabStations.indices) {
                 playDabStation(st.dabStations, st.dabIndex) { msg -> onStreamErrorCallback?.invoke(msg) }
             }
+            return
+        }
+        if (useVlcForCurrentTrack) {
+            requestAudioFocusIfNeeded()
+            isDucked = false
+            applyEffectivePlayerVolume()
+            vlcBackend.applySpeed(_playbackState.value.playbackSpeed)
+            vlcBackend.resume()
+            _playbackState.update { it.copy(isPlaying = true) }
+            syncForegroundService(isPlayingOrBuffering = true)
+            startProgressTicker()
+            startVisualizerTicker()
             return
         }
         val mp = mediaPlayer ?: return
@@ -455,7 +550,7 @@ class BoomboxAudioPlayer(
             return
         }
         if (state.queue.isEmpty()) return
-        if (state.positionMs > 3000L && mediaPlayer != null) {
+        if (state.positionMs > 3000L && (mediaPlayer != null || useVlcForCurrentTrack)) {
             seekTo(0L)
             return
         }
@@ -467,9 +562,16 @@ class BoomboxAudioPlayer(
         val state = _playbackState.value
         if (state.isLiveStream) return
         val clamped = positionMs.coerceIn(0L, state.durationMs.coerceAtLeast(1L))
-        runCatching { mediaPlayer?.seekTo(clamped.toInt()) }
+        if (useVlcForCurrentTrack) {
+            vlcBackend.seekTo(clamped)
+        } else {
+            runCatching { mediaPlayer?.seekTo(clamped.toInt()) }
+        }
         _playbackState.update { it.copy(positionMs = clamped) }
         applyEffectivePlayerVolume()
+        if (state.currentTrack != null) {
+            syncForegroundService(isPlayingOrBuffering = state.isPlaying)
+        }
     }
 
     fun toggleRepeatMode() {
@@ -508,12 +610,22 @@ class BoomboxAudioPlayer(
         val safeSpeed = speed.coerceIn(0.5f, 2.0f)
         _playbackState.update { it.copy(playbackSpeed = safeSpeed) }
         if (_playbackState.value.isLiveStream) return
+        if (useVlcForCurrentTrack) {
+            vlcBackend.applySpeed(safeSpeed)
+            if (_playbackState.value.currentTrack != null) {
+                syncForegroundService(isPlayingOrBuffering = _playbackState.value.isPlaying)
+            }
+            return
+        }
         mediaPlayer?.let { mp ->
             val wasPlaying = _playbackState.value.isPlaying
             applySpeedToPlayer(mp, safeSpeed)
             if (!wasPlaying) {
                 runCatching { if (mp.isPlaying) mp.pause() }
             }
+        }
+        if (_playbackState.value.currentTrack != null) {
+            syncForegroundService(isPlayingOrBuffering = _playbackState.value.isPlaying)
         }
     }
 
@@ -562,8 +674,12 @@ class BoomboxAudioPlayer(
         val base = _playbackState.value.volumeFraction.coerceIn(0f, 1f)
         val duckMult = if (isDucked) 0.25f else 1.0f
         val effective = (base * duckMult * fadeMultiplier).coerceIn(0f, 1f)
-        runCatching { mediaPlayer?.setVolume(effective, effective) }
-        runCatching { nextMediaPlayer?.setVolume(base * duckMult, base * duckMult) }
+        if (useVlcForCurrentTrack) {
+            vlcBackend.applyVolume(effective)
+        } else {
+            runCatching { mediaPlayer?.setVolume(effective, effective) }
+            runCatching { nextMediaPlayer?.setVolume(base * duckMult, base * duckMult) }
+        }
     }
 
     private fun requestAudioFocusIfNeeded() {
@@ -605,12 +721,72 @@ class BoomboxAudioPlayer(
         }
     }
 
+    private fun isWmaOrAsfTrack(track: MusicTrack): Boolean {
+        val path = (track.filePath ?: track.contentUri ?: track.fileName).lowercase()
+        val mime = track.mimeType.lowercase()
+        return path.endsWith(".wma") || path.endsWith(".asf") ||
+            mime.contains("wma") || mime.contains("ms-asf")
+    }
+
+    private fun startTrackWithVlcBackend(track: MusicTrack, index: Int, autoPlay: Boolean) {
+        useVlcForCurrentTrack = true
+        pendingVlcTrack = track
+        pendingVlcIndex = index
+        pendingVlcAutoPlay = autoPlay
+        if (autoPlay) requestAudioFocusIfNeeded()
+
+        val eq = _equalizerState.value
+        val started = vlcBackend.startTrack(
+            track = track,
+            autoPlay = autoPlay,
+            volumeFraction = _playbackState.value.volumeFraction,
+            playbackSpeed = _playbackState.value.playbackSpeed,
+            eqEnabled = eq.isEnabled,
+            eqBandLevelsDb = eq.bandLevelsDb,
+        )
+        if (started) {
+            _playbackState.update {
+                it.copy(
+                    currentTrack = track,
+                    currentIndex = index,
+                    durationMs = track.durationMs,
+                    positionMs = 0L,
+                    isPlaying = autoPlay,
+                    isLiveStream = false,
+                    isBuffering = false,
+                    activeDabStation = null,
+                )
+            }
+            if (autoPlay) {
+                syncForegroundService(isPlayingOrBuffering = true)
+            }
+        } else {
+            useVlcForCurrentTrack = false
+            _playbackState.update {
+                it.copy(
+                    currentTrack = track,
+                    currentIndex = index,
+                    durationMs = track.durationMs,
+                    positionMs = 0L,
+                    isPlaying = false,
+                )
+            }
+            syncForegroundService(isPlayingOrBuffering = false)
+        }
+    }
+
     private fun startTrackAtIndex(index: Int, autoPlay: Boolean) {
         val queue = _playbackState.value.queue
         if (index !in queue.indices) return
         val track = queue[index]
         releaseMediaPlayer()
         loadWavMetadata(track.filePath)
+
+        // Route WMA / ASF files directly through the bundled LibVLC decoder
+        if (isWmaOrAsfTrack(track)) {
+            startTrackWithVlcBackend(track, index, autoPlay)
+            return
+        }
 
         val mp = MediaPlayer()
         mediaPlayer = mp
@@ -659,25 +835,15 @@ class BoomboxAudioPlayer(
                 handleTrackCompleted()
             }
             mp.setOnErrorListener { _, _, _ ->
-                _playbackState.update { it.copy(isPlaying = false) }
-                stopProgressTicker()
-                stopVisualizerTicker()
-                syncForegroundService(isPlayingOrBuffering = false)
+                // Automatic fallback to LibVLC if device's MediaPlayer lacks codec support (e.g. renamed WMA)
+                releaseMediaPlayer()
+                startTrackWithVlcBackend(track, index, autoPlay)
                 true
             }
             mp.prepareAsync()
         } catch (_: Exception) {
             releaseMediaPlayer()
-            _playbackState.update {
-                it.copy(
-                    currentTrack = track,
-                    currentIndex = index,
-                    durationMs = track.durationMs,
-                    positionMs = 0L,
-                    isPlaying = false,
-                )
-            }
-            syncForegroundService(isPlayingOrBuffering = false)
+            startTrackWithVlcBackend(track, index, autoPlay)
         }
     }
 
@@ -707,11 +873,12 @@ class BoomboxAudioPlayer(
 
     fun refreshGaplessNextTrack() {
         clearNextMediaPlayer()
-        if (!gaplessPlaybackEnabled || _playbackState.value.isLiveStream || shouldStopAfterCurrentSong()) return
+        if (!gaplessPlaybackEnabled || useVlcForCurrentTrack || _playbackState.value.isLiveStream || shouldStopAfterCurrentSong()) return
         val currentMp = mediaPlayer ?: return
         val state = _playbackState.value
         val nextIndex = resolveNextIndexForCompletion(state) ?: return
         val nextTrack = state.queue.getOrNull(nextIndex) ?: return
+        if (isWmaOrAsfTrack(nextTrack)) return
 
         val nextMp = MediaPlayer()
         nextMediaPlayer = nextMp
@@ -859,8 +1026,12 @@ class BoomboxAudioPlayer(
     }
 
     private fun applyEqualizerToHardware() {
-        val eq = equalizer ?: return
         val eqState = _equalizerState.value
+        if (useVlcForCurrentTrack) {
+            vlcBackend.applyEqualizer(eqState.isEnabled, eqState.bandLevelsDb)
+            return
+        }
+        val eq = equalizer ?: return
         runCatching {
             eq.enabled = eqState.isEnabled
             val range = eq.bandLevelRange
@@ -913,16 +1084,16 @@ class BoomboxAudioPlayer(
             while (isActive) {
                 val st = _playbackState.value
                 val mp = mediaPlayer
-                if (!st.isPlaying || mp == null) {
+                if (!st.isPlaying || (!useVlcForCurrentTrack && mp == null)) {
                     _visualizerFrame.value = VisualizerFrame(isActive = false)
                     delay(80L)
                     continue
                 }
 
-                val posMs = if (st.isLiveStream) {
-                    (System.currentTimeMillis() - liveStreamStartedAtMs).coerceAtLeast(0L)
-                } else {
-                    runCatching { mp.currentPosition.toLong() }.getOrDefault(st.positionMs)
+                val posMs = when {
+                    st.isLiveStream -> (System.currentTimeMillis() - liveStreamStartedAtMs).coerceAtLeast(0L)
+                    useVlcForCurrentTrack -> vlcBackend.currentPositionMs
+                    else -> runCatching { mp?.currentPosition?.toLong() ?: st.positionMs }.getOrDefault(st.positionMs)
                 }
 
                 val currentWavPath = wavFilePath
@@ -1056,27 +1227,45 @@ class BoomboxAudioPlayer(
         stopProgressTicker()
         progressJob = scope.launch {
             while (isActive) {
-                val mp = mediaPlayer
                 val st = _playbackState.value
-                if (mp != null) {
-                    runCatching {
-                        if (mp.isPlaying) {
-                            if (st.isLiveStream) {
-                                val elapsed = (System.currentTimeMillis() - liveStreamStartedAtMs).coerceAtLeast(0L)
-                                _playbackState.update { it.copy(positionMs = elapsed) }
+                if (useVlcForCurrentTrack) {
+                    if (vlcBackend.isPlaying) {
+                        val pos = vlcBackend.currentPositionMs
+                        val dur = vlcBackend.durationMs.takeIf { it > 0L } ?: st.durationMs.coerceAtLeast(1L)
+                        _playbackState.update { it.copy(positionMs = pos, durationMs = dur) }
+                        if (fadeOnTrackEndEnabled && dur > 5000L) {
+                            val remainingMs = (dur - pos).coerceAtLeast(0L)
+                            val fadeWindowMs = 3500L
+                            if (remainingMs <= fadeWindowMs) {
+                                val ratio = (remainingMs.toFloat() / fadeWindowMs.toFloat()).coerceIn(0.08f, 1f)
+                                applyEffectivePlayerVolume(fadeMultiplier = ratio)
                             } else {
-                                val pos = mp.currentPosition.toLong().coerceAtLeast(0L)
-                                val dur = st.durationMs.coerceAtLeast(1L)
-                                _playbackState.update { it.copy(positionMs = pos) }
+                                applyEffectivePlayerVolume(fadeMultiplier = 1f)
+                            }
+                        }
+                    }
+                } else {
+                    val mp = mediaPlayer
+                    if (mp != null) {
+                        runCatching {
+                            if (mp.isPlaying) {
+                                if (st.isLiveStream) {
+                                    val elapsed = (System.currentTimeMillis() - liveStreamStartedAtMs).coerceAtLeast(0L)
+                                    _playbackState.update { it.copy(positionMs = elapsed) }
+                                } else {
+                                    val pos = mp.currentPosition.toLong().coerceAtLeast(0L)
+                                    val dur = st.durationMs.coerceAtLeast(1L)
+                                    _playbackState.update { it.copy(positionMs = pos) }
 
-                                if (fadeOnTrackEndEnabled && dur > 5000L) {
-                                    val remainingMs = (dur - pos).coerceAtLeast(0L)
-                                    val fadeWindowMs = 3500L
-                                    if (remainingMs <= fadeWindowMs) {
-                                        val ratio = (remainingMs.toFloat() / fadeWindowMs.toFloat()).coerceIn(0.08f, 1f)
-                                        applyEffectivePlayerVolume(fadeMultiplier = ratio)
-                                    } else {
-                                        applyEffectivePlayerVolume(fadeMultiplier = 1f)
+                                    if (fadeOnTrackEndEnabled && dur > 5000L) {
+                                        val remainingMs = (dur - pos).coerceAtLeast(0L)
+                                        val fadeWindowMs = 3500L
+                                        if (remainingMs <= fadeWindowMs) {
+                                            val ratio = (remainingMs.toFloat() / fadeWindowMs.toFloat()).coerceIn(0.08f, 1f)
+                                            applyEffectivePlayerVolume(fadeMultiplier = ratio)
+                                        } else {
+                                            applyEffectivePlayerVolume(fadeMultiplier = 1f)
+                                        }
                                     }
                                 }
                             }
@@ -1098,6 +1287,12 @@ class BoomboxAudioPlayer(
         stopProgressTicker()
         stopVisualizerTicker()
         clearNextMediaPlayer()
+        if (useVlcForCurrentTrack) {
+            vlcBackend.stopAndCloseMedia()
+            useVlcForCurrentTrack = false
+        }
+        pendingVlcTrack = null
+        pendingVlcIndex = -1
         runCatching { equalizer?.release() }
         equalizer = null
         runCatching {
@@ -1110,6 +1305,7 @@ class BoomboxAudioPlayer(
     fun release() {
         abandonAudioFocus()
         releaseMediaPlayer()
+        runCatching { vlcBackend.release() }
         syncForegroundService(isPlayingOrBuffering = false)
         scope.cancel()
     }
